@@ -31,12 +31,16 @@ def sender(peer):
                 time.sleep(0.2)
 
 
+vc = {}                      # векторные часы этого узла
+
+
 def say(text):
     global clock, sent
     with lock:
         clock += 1
         sent += 1
-        entry = {"text": text, "from": NODE_ID, "lamport": clock}
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        entry = {"text": text, "from": NODE_ID, "lamport": clock, "vc": dict(vc)}
         log.append(entry)
         for q in outbox.values():
             q.put({"id": f"{NODE_ID}-{sent}", "entry": entry})
@@ -48,9 +52,12 @@ def receive(message):
         if message["id"] in received:      # дубликат
             return
         received.add(message["id"])
-        clock = max(clock, message["entry"]["lamport"]) + 1
-        log.append(message["entry"])
-
+        entry = message["entry"]
+        clock = max(clock, entry["lamport"]) + 1
+        for node, count in entry["vc"].items():
+            vc[node] = max(vc.get(node, 0), count)
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        log.append(entry)
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
