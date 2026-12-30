@@ -1,10 +1,55 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
 import json
 import os
+import queue
+import threading
+import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = os.environ["PEERS"].split(",")
+
+lock = threading.Lock()      # защищает данные ниже
+log = []                     # сообщения в порядке получения
+clock = 0                    # часы Лэмпорта
+received = set()             # id уже принятых сообщений
+sent = 0                     # сколько сообщений отправил этот узел
+outbox = {peer: queue.Queue() for peer in PEERS}   # очередь на каждого соседа
+
+
+def sender(peer):
+    while True:
+        message = outbox[peer].get()
+        data = json.dumps(message).encode()
+        while True:                  # повторяем, пока сосед не ответит
+            try:
+                request = urllib.request.Request(
+                    f"http://{peer}/msg", data, {"Content-Type": "application/json"})
+                with urllib.request.urlopen(request, timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.2)
+
+
+def say(text):
+    global clock, sent
+    with lock:
+        clock += 1
+        sent += 1
+        entry = {"text": text, "from": NODE_ID, "lamport": clock}
+        log.append(entry)
+        for q in outbox.values():
+            q.put({"id": f"{NODE_ID}-{sent}", "entry": entry})
+
+
+def receive(message):
+    global clock
+    with lock:
+        if message["id"] in received:      # дубликат
+            return
+        received.add(message["id"])
+        clock = max(clock, message["entry"]["lamport"]) + 1
+        log.append(message["entry"])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -22,16 +67,26 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            with lock:
+                messages = list(log)
+            return self.reply(200, {"messages": messages})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
-
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path == "/say":
+            say(self.body()["text"])
+            return self.reply(200, {"ok": True})
+        if self.path == "/msg":
+            receive(self.body())
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
 
+
+for peer in PEERS:
+    threading.Thread(target=sender, args=(peer,), daemon=True).start()
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
